@@ -74,9 +74,9 @@ runs:
         # Get kernel version from Image if available
         KERNEL_VER_STR=""
         if [ -f "/home/runner/out/dist/Image" ]; then
-          KERNEL_VER_STR=$(strings "/home/runner/out/dist/Image" | grep -m1 "^Linux version " | sed 's/Linux version //' || echo "")
+          KERNEL_VER_STR=$(strings "/home/runner/out/dist/Image" | grep -Em1 "^Linux version [0-9]+\.[0-9]+" | sed 's/Linux version //' || echo "")
         elif [ -f "/home/runner/out/Image" ]; then
-          KERNEL_VER_STR=$(strings "/home/runner/out/Image" | grep -m1 "^Linux version " | sed 's/Linux version //' || echo "")
+          KERNEL_VER_STR=$(strings "/home/runner/out/Image" | grep -Em1 "^Linux version [0-9]+\.[0-9]+" | sed 's/Linux version //' || echo "")
         fi
 
         # Get KSU version from env (set by kernelsu action)

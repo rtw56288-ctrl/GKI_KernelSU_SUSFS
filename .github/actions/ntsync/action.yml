@@ -55,6 +55,7 @@ runs:
         fi
 
         patch -p1 < ${{ github.workspace }}/kernel_patches/common/ntsync/ntsync_base.patch
+        python3 "${{ github.workspace }}/.github/scripts/ntsync_audit_fix.py" drivers/misc/ntsync.c
 
     - name: Enable NTSync
       shell: bash

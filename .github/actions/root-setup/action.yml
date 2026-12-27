@@ -208,6 +208,13 @@ runs:
           fi
         done
 
+    - name: Apply audited KernelSU-Next fixes
+      if: inputs.flavor == 'next'
+      shell: bash
+      working-directory: ${{ github.workspace }}/kernel
+      run: |
+        python3 "${{ github.workspace }}/.github/scripts/ksun_audit_fixes.py" KernelSU-Next/kernel
+
     - name: Disable multi-manager for BakaSU
       if: inputs.flavor == 'bakasu'
       shell: bash
