@@ -14,7 +14,11 @@ Covers:
   - fs/namespace.c & fs/statfs.c:
       * Unlock mount_lock before mntput() in susfs_get_non_sus_vfsmnt_from_vfsmnt();
         return NULL if fallback vfsmnt cannot be pinned; check NULL in vfs_statfs().
-      * Fast-skip susfs_get_non_sus_vfsmnt_from_vfsmnt() when mnt_id < DEFAULT_KSU_MNT_ID.
+      * Fast-skip susfs_get_non_sus_vfsmnt_from_vfsmnt() when mnt_id < DEFAULT_KSU_MNT_ID
+        (+ #include "mount.h" in statfs.c so real_mount() compiles).
+      * 5th-audit VFS: set VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT in the unshared
+        allocator and clear it on clone_mnt()'s flags copy (mnt_id ida leak /
+        wrong ida_free on the out_free path).
   - fs/namei.c:
       * path_openat(): guard !(file->f_mode & (FMODE_OPENED|FMODE_CREATED)), use nd->inode,
         return -ECHILD under LOOKUP_RCU instead of sleeping in getname_kernel()/srcu_read_lock().
@@ -22,13 +26,16 @@ Covers:
       * link_path_walk(): use READ_ONCE(nd->inode) instead of double-reading d_inode.
       * lookup_one_qstr_excl() & __lookup_slow(): unconditional dput(dentry).
       * vfs_readlink(): check res >= 0 to match byte-count return.
+      * Gate the remaining sus-path checks (lookup_dcache, lookup_one_qstr_excl,
+        __lookup_slow, open_last_lookups) behind susfs_has_sus_path, single inode read.
   - fs/readdir.c:
       * Gate ilookup()/iput() behind static_branch_unlikely(&susfs_has_sus_path) and skip "."/"..".
   - fs/proc/task_mmu.c:
       * Gate susfs_sus_kstat_spoof_show_map_vma() behind susfs_is_current_app_uid().
   - security/selinux/*:
       * status.c: remove sequence-skipping early returns (broken seqlock / torn reads).
-      * ss/services.c: restore NUL-mutated scontext2 on -ESTALE retry; flip likely->unlikely.
+      * ss/services.c: restore NUL-mutated scontext2 on -ESTALE retry in BOTH
+        copies (stock + susfs _core); flip likely->unlikely.
       * avc.c: static_branch_unlikely + guard susfs_ksu_sid != 0.
       * selinuxfs.c: check fake_status before selinux_kernel_status_page(), smp_load_acquire,
         READ_ONCE(ksu_selinux_hide_running).
@@ -48,6 +55,9 @@ Covers:
       * NUL-terminate userspace strings after copy_from_user().
       * Serialize fake_cmdline_or_bootconfig alloc with mutex + READ_ONCE() in reader.
       * Fix sdcard monitor mark leak, double-path_put, group leak on failure, and re-entry guard.
+      * 5th-audit HIGH: NULL-check susfs_get_non_sus_vfsmnt_from_vfsmnt() in
+        susfs_mark_inode_sus_kstat() (fuse + non-fuse); spoofed_size %u->%llu
+        so the ENABLE_LOG=y build survives -Werror=format.
 
 Usage: susfs_515_audit_fixes.py <kernel/common>
 """
@@ -58,7 +68,13 @@ import sys
 
 
 def replace_once(text: str, old: str, new: str, label: str) -> tuple[str, bool]:
-    if new in text:
+    # NOTE: `new` may legitimately be "" (pure deletion, e.g. status.c).
+    # "" is in every string, so the already-applied check must be
+    # "old is gone" in that case, otherwise deletions silently never apply.
+    if new and new in text:
+        print(f"  audit-fix: {label}: already applied")
+        return text, False
+    if not new and old not in text:
         print(f"  audit-fix: {label}: already applied")
         return text, False
     count = text.count(old)
@@ -233,6 +249,18 @@ def patch_namespace_statfs(tree: pathlib.Path) -> None:
 
     sf_p = tree / "fs/statfs.c"
     sf = sf_p.read_text(encoding="utf-8")
+    # real_mount() lives in fs/mount.h, which statfs.c does not include;
+    # without this the mnt_id fast-skip below fails to compile.
+    sf, c2 = replace_once(
+        sf,
+        '#include "internal.h"\n',
+        '#include "internal.h"\n'
+        '#include "mount.h" /* real_mount() for the SUSFS mnt_id fast-skip below */\n',
+        "fs/statfs.c include mount.h for real_mount()",
+    )
+    if c2:
+        sf_p.write_text(sf, encoding="utf-8")
+        sf = sf_p.read_text(encoding="utf-8")
     sf, c2 = replace_once(
         sf,
         "\tif (likely(susfs_is_current_proc_umounted())) {\n"
@@ -263,6 +291,41 @@ def patch_namespace_statfs(tree: pathlib.Path) -> None:
     )
     if c2:
         sf_p.write_text(sf, encoding="utf-8")
+
+    # 5th-audit (VFS/refcount): clone_mnt() copies mnt_flags verbatim, so a
+    # mount cloned from an unshared KSU mount via alloc_vfsmnt() (fresh ida
+    # id) inherits VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT and mnt_free_id()
+    # then leaks its ida id. Conversely the unshared alloc path only sets
+    # the bit later in clone_mnt(), so the out_free: path (group-id alloc
+    # failure before the copy) reaches mnt_free_id() with the bit clear and
+    # ida_free()s old->mnt_id -- another mount's live id. Fix both ends:
+    # set the bit in the unshared allocator, clear it on the flags copy
+    # (the existing conditional re-set below restores it for real unshares).
+    ns, c = replace_in_function(
+        ns,
+        r"static struct mount \*susfs_alloc_unshare_ksu_vfsmnt",
+        "\tif (mnt) {\n"
+        "\t\tmnt->mnt_id = old_mnt_id;\n",
+        "\tif (mnt) {\n"
+        "\t\tmnt->mnt_id = old_mnt_id;\n"
+        "\t\tmnt->mnt.mnt_flags |= VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT;\n",
+        "fs/namespace.c set KSU_UNSHARED flag in unshare allocator",
+    )
+    if c:
+        ns_p.write_text(ns, encoding="utf-8")
+    ns, c = replace_once(
+        ns,
+        "\tmnt->mnt.mnt_flags = old->mnt.mnt_flags;\n"
+        "\tmnt->mnt.mnt_flags &= ~(MNT_WRITE_HOLD|MNT_MARKED|MNT_INTERNAL|MNT_UMOUNT);\n",
+        "\tmnt->mnt.mnt_flags = old->mnt.mnt_flags;\n"
+        "\tmnt->mnt.mnt_flags &= ~(MNT_WRITE_HOLD|MNT_MARKED|MNT_INTERNAL|MNT_UMOUNT);\n"
+        "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+        "\tmnt->mnt.mnt_flags &= ~VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT;\n"
+        "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n",
+        "fs/namespace.c clear copied KSU_UNSHARED flag in clone_mnt",
+    )
+    if c:
+        ns_p.write_text(ns, encoding="utf-8")
 
 
 def patch_namei(tree: pathlib.Path) -> None:
@@ -382,12 +445,6 @@ def patch_namei(tree: pathlib.Path) -> None:
         "\t\tif (!error && !is_nd_state_root_preset &&\n"
         "\t\t    !(file->f_mode & (FMODE_OPENED | FMODE_CREATED))) {\n"
         "\t\t\tstruct inode *orig_inode = READ_ONCE(nd->inode);\n"
-        "\t\t\tif (nd->flags & LOOKUP_RCU) {\n"
-        "\t\t\t\tif (unlikely(read_seqcount_retry(&nd->path.dentry->d_seq, nd->seq))) {\n"
-        "\t\t\t\t\terror = -ECHILD;\n"
-        "\t\t\t\t\tgoto skip_open_redirect;\n"
-        "\t\t\t\t}\n"
-        "\t\t\t}\n"
         "\t\t\tif (orig_inode &&\n"
         "\t\t\t    SUSFS_IS_INODE_OPEN_REDIRECT_WITHOUT_UID_CHECK(orig_inode)) {\n"
         "\t\t\t\tif (nd->flags & LOOKUP_RCU) {\n"
@@ -448,6 +505,105 @@ def patch_namei(tree: pathlib.Path) -> None:
         "fs/namei.c vfs_readlink default op res >= 0",
     )
     changed |= c
+
+    # Remaining sus-path sites missed by earlier rounds: gate behind
+    # susfs_has_sus_path and read d_inode once (all slow paths, refs held;
+    # behaviour unchanged when the key is enabled). lookup_dcache() runs on
+    # every dcache lookup, so the gate matters there most.
+    for old, new, label in [
+        (
+            "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+            "\tif (dentry && !IS_ERR(dentry) && dentry->d_inode && susfs_is_inode_sus_path(dentry->d_inode)) {\n"
+            "\t\tif (d_in_lookup(dentry))\n"
+            "\t\t\td_lookup_done(dentry);\n"
+            "\t\tdput(dentry);\n"
+            "\t\treturn NULL;\n"
+            "\t}\n"
+            "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH",
+            "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+            "\tif (static_branch_unlikely(&susfs_has_sus_path) && dentry && !IS_ERR(dentry)) {\n"
+            "\t\tstruct inode *sus_inode = d_backing_inode(dentry);\n"
+            "\t\tif (sus_inode && susfs_is_inode_sus_path(sus_inode)) {\n"
+            "\t\t\tif (d_in_lookup(dentry))\n"
+            "\t\t\t\td_lookup_done(dentry);\n"
+            "\t\t\tdput(dentry);\n"
+            "\t\t\treturn NULL;\n"
+            "\t\t}\n"
+            "\t}\n"
+            "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH",
+            "fs/namei.c lookup_dcache static_key gate + single inode read",
+        ),
+        (
+            "\tif (unlikely(dentry) && !IS_ERR(dentry) && dentry->d_inode && !found_sus_path && susfs_is_inode_sus_path(dentry->d_inode)) {\n"
+            "\t\tif (d_in_lookup(dentry))\n"
+            "\t\t\td_lookup_done(dentry);\n"
+            "\t\tdput(dentry);\n"
+            "\t\tdentry = d_alloc(base, &susfs_fake_qstr_name);\n"
+            "\t\tfound_sus_path = true;\n"
+            "\t\tgoto retry;\n"
+            "\t}",
+            "\tif (static_branch_unlikely(&susfs_has_sus_path) && unlikely(dentry) && !IS_ERR(dentry) && !found_sus_path) {\n"
+            "\t\tstruct inode *sus_inode = d_backing_inode(dentry);\n"
+            "\t\tif (sus_inode && susfs_is_inode_sus_path(sus_inode)) {\n"
+            "\t\t\tif (d_in_lookup(dentry))\n"
+            "\t\t\t\td_lookup_done(dentry);\n"
+            "\t\t\tdput(dentry);\n"
+            "\t\t\tdentry = d_alloc(base, &susfs_fake_qstr_name);\n"
+            "\t\t\tfound_sus_path = true;\n"
+            "\t\t\tgoto retry;\n"
+            "\t\t}\n"
+            "\t}",
+            "fs/namei.c lookup_one_qstr_excl static_key gate + single inode read",
+        ),
+        (
+            "\tif (is_nd_flags_lookup_last && !found_sus_path && dentry && !IS_ERR(dentry) && dentry->d_inode &&\n"
+            "\t\tsusfs_is_inode_sus_path(dentry->d_inode))\n"
+            "\t{\n"
+            "\t\tif (d_in_lookup(dentry))\n"
+            "\t\t\td_lookup_done(dentry);\n"
+            "\t\tdput(dentry);\n"
+            "\t\tdentry = d_alloc_parallel(dir, &susfs_fake_qstr_name, &wq);\n"
+            "\t\tfound_sus_path = true;\n"
+            "\t\tgoto retry;\n"
+            "\t}",
+            "\tif (static_branch_unlikely(&susfs_has_sus_path) && is_nd_flags_lookup_last && !found_sus_path && dentry && !IS_ERR(dentry)) {\n"
+            "\t\tstruct inode *sus_inode = d_backing_inode(dentry);\n"
+            "\t\tif (sus_inode && susfs_is_inode_sus_path(sus_inode)) {\n"
+            "\t\t\tif (d_in_lookup(dentry))\n"
+            "\t\t\t\td_lookup_done(dentry);\n"
+            "\t\t\tdput(dentry);\n"
+            "\t\t\tdentry = d_alloc_parallel(dir, &susfs_fake_qstr_name, &wq);\n"
+            "\t\t\tfound_sus_path = true;\n"
+            "\t\t\tgoto retry;\n"
+            "\t\t}\n"
+            "\t}",
+            "fs/namei.c __lookup_slow static_key gate + single inode read",
+        ),
+        (
+            "\tif (is_nd_state_open_last && dentry && !IS_ERR(dentry) && dentry->d_inode &&\n"
+            "\t\tsusfs_is_inode_sus_path(dentry->d_inode))\n"
+            "\t{\n"
+            "\t\tif (d_in_lookup(dentry))\n"
+            "\t\t\td_lookup_done(dentry);\n"
+            "\t\tdput(dentry);\n"
+            "\t\tdentry = NULL;\n"
+            "\t\tfound_sus_path = true;\n"
+            "\t}",
+            "\tif (static_branch_unlikely(&susfs_has_sus_path) && is_nd_state_open_last && dentry && !IS_ERR(dentry)) {\n"
+            "\t\tstruct inode *sus_inode = d_backing_inode(dentry);\n"
+            "\t\tif (sus_inode && susfs_is_inode_sus_path(sus_inode)) {\n"
+            "\t\t\tif (d_in_lookup(dentry))\n"
+            "\t\t\t\td_lookup_done(dentry);\n"
+            "\t\t\tdput(dentry);\n"
+            "\t\t\tdentry = NULL;\n"
+            "\t\t\tfound_sus_path = true;\n"
+            "\t\t}\n"
+            "\t}",
+            "fs/namei.c open_last_lookups static_key gate + single inode read",
+        ),
+    ]:
+        t, c = replace_once(t, old, new, label)
+        changed |= c
 
     if changed:
         p.write_text(t, encoding="utf-8")
@@ -568,7 +724,12 @@ def patch_selinux(tree: pathlib.Path) -> None:
     sv_p = tree / "security/selinux/ss/services.c"
     sv = sv_p.read_text(encoding="utf-8")
     c_any = False
-    sv, c = replace_once(
+    # The identical -ESTALE retry block exists TWICE after the SUSFS patch:
+    # in stock security_context_to_sid_core() and in SUSFS's copy
+    # susfs_security_context_to_sid_core(). Both parse a scontext2 buffer
+    # that string_to_context_struct() NUL-mutates, so both copies need the
+    # restore (same locals: scontext/scontext_len/scontext2). Anchor on 2.
+    sv, c = replace_exact_count(
         sv,
         "\t\tcontext_destroy(&context);\n"
         "\t\tgoto retry;",
@@ -576,6 +737,7 @@ def patch_selinux(tree: pathlib.Path) -> None:
         "\t\tmemcpy(scontext2, scontext, scontext_len);\n"
         "\t\tscontext2[scontext_len] = '\\0';\n"
         "\t\tgoto retry;",
+        2,
         "security/selinux/ss/services.c restore scontext2 on -ESTALE",
     )
     c_any |= c
@@ -1309,6 +1471,50 @@ def patch_susfs_c(tree: pathlib.Path) -> None:
         "\t\treturn;\n"
         "\tif (IS_ERR(kthread_run(susfs_sdcard_monitor_fn, NULL, \"susfs_sdcard_monitor\"))) {",
         "fs/susfs.c guard sdcard monitor re-entry",
+    )
+    changed |= c
+
+    # 13. 5th-audit HIGH: susfs_get_non_sus_vfsmnt_from_vfsmnt() can now
+    # return NULL (bad ancestor root); both call sites in
+    # susfs_mark_inode_sus_kstat() dereferenced it unconditionally.
+    # statfs.c already NULL-checks; do the same here (fuse + non-fuse).
+    t, c = replace_once(
+        t,
+        "\t\tno_sus_vfsmnt = susfs_get_non_sus_vfsmnt_from_vfsmnt(path.mnt);\n"
+        "\t\terr = statfs_by_dentry_wrapper(no_sus_vfsmnt->mnt_root, &new_entry->spoofed_kstatfs);",
+        "\t\tno_sus_vfsmnt = susfs_get_non_sus_vfsmnt_from_vfsmnt(path.mnt);\n"
+        "\t\tif (!no_sus_vfsmnt) {\n"
+        "\t\t\terr = -EINVAL;\n"
+        "\t\t\tgoto out_path_put_path;\n"
+        "\t\t}\n"
+        "\t\terr = statfs_by_dentry_wrapper(no_sus_vfsmnt->mnt_root, &new_entry->spoofed_kstatfs);",
+        "fs/susfs.c NULL-check get_non_sus_vfsmnt (fuse)",
+    )
+    changed |= c
+    t, c = replace_once(
+        t,
+        "\tno_sus_vfsmnt = susfs_get_non_sus_vfsmnt_from_vfsmnt(path.mnt);\n"
+        "\terr = statfs_by_dentry_wrapper(no_sus_vfsmnt->mnt_root, &new_entry->spoofed_kstatfs);",
+        "\tno_sus_vfsmnt = susfs_get_non_sus_vfsmnt_from_vfsmnt(path.mnt);\n"
+        "\tif (!no_sus_vfsmnt) {\n"
+        "\t\terr = -EINVAL;\n"
+        "\t\tgoto out_path_put_path;\n"
+        "\t}\n"
+        "\terr = statfs_by_dentry_wrapper(no_sus_vfsmnt->mnt_root, &new_entry->spoofed_kstatfs);",
+        "fs/susfs.c NULL-check get_non_sus_vfsmnt (non-fuse)",
+    )
+    changed |= c
+
+    # 14. Pre-existing LOG=y build break: spoofed_size is `long long`
+    # (include/linux/susfs.h) but both add/update kstat log lines print it
+    # with %u -- hard error under -Werror=format. Invisible with
+    # ENABLE_LOG=n because the macro discards its arguments.
+    t, c = replace_exact_count(
+        t,
+        "spoofed_size: '%u'",
+        "spoofed_size: '%llu'",
+        2,
+        "fs/susfs.c spoofed_size %u -> %llu in kstat logs",
     )
     changed |= c
 
