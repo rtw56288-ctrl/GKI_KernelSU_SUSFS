@@ -155,8 +155,18 @@ def main() -> None:
         ns_path.write_text(ns_c, encoding="utf-8")
 
     # 5. security/selinux/hooks.c: guard size > 0 before str[size - 1]
+    # Scoped to susfs_selinux_inode_setxattr() because upstream
+    # selinux_inode_setxattr() carries the exact same block.
     hooks_path = tree / "security/selinux/hooks.c"
     hooks_c = hooks_path.read_text(encoding="utf-8")
+    m_hooks = re.search(
+        r"static int susfs_selinux_inode_setxattr\b.*?^}",
+        hooks_c,
+        re.MULTILINE | re.DOTALL,
+    )
+    if not m_hooks:
+        sys.exit("ERROR: audit-fix: could not locate susfs_selinux_inode_setxattr() in security/selinux/hooks.c")
+    fn_body = m_hooks.group(0)
     old_hooks = (
         "\t\t\tif (value) {\n"
         "\t\t\t\tconst char *str = value;\n"
@@ -177,10 +187,11 @@ def main() -> None:
         "\t\t\t\t\taudit_size = size;\n"
         "\t\t\t} else {"
     )
-    hooks_c, changed = replace_once(
-        hooks_c, old_hooks, new_hooks, "security/selinux/hooks.c setxattr size>0 guard"
+    new_body, changed = replace_once(
+        fn_body, old_hooks, new_hooks, "security/selinux/hooks.c susfs setxattr size>0 guard"
     )
     if changed:
+        hooks_c = hooks_c[: m_hooks.start()] + new_body + hooks_c[m_hooks.end() :]
         hooks_path.write_text(hooks_c, encoding="utf-8")
 
 
