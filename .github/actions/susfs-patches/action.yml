@@ -191,12 +191,20 @@ runs:
             # 5.10/5.15 lts backported `if (error) goto out_path;` after
             # vfs_getattr() in vfs_statx(), which this SUSFS hunk predates, so
             # hunk #6 (the getname_flags + SUS_KSTAT rewrite) no longer matches.
+            # On 5.15+, filename_lookup() does NOT consume fname; the caller
+            # MUST call putname(fname) or every stat() leaks 4 KiB from names_cache.
+            stat_lts_patch="${{ github.workspace }}/.github/actions/susfs-patches/stat_vfs_statx_lts.patch"
+            case "${{ inputs.version }}" in
+              android13-5.15|android14-5.15)
+                stat_lts_patch="${{ github.workspace }}/.github/actions/susfs-patches/stat_vfs_statx_lts_515.patch"
+                ;;
+            esac
             if [ -f fs/stat.c.rej ] \
                && grep -q '^+orig_flow:' fs/stat.c.rej \
                && grep -qF 'error = user_path_at(dfd, filename, lookup_flags, &path);' fs/stat.c \
-               && patch -p1 < "${{ github.workspace }}/.github/actions/susfs-patches/stat_vfs_statx_lts.patch"; then
+               && patch -p1 < "$stat_lts_patch"; then
               rm -f fs/stat.c.rej
-              fixed="fs/stat.c: vfs_statx() reshaped for the lts vfs_getattr() error check"
+              fixed="fs/stat.c: vfs_statx() reshaped via $(basename "$stat_lts_patch")"
             fi
 
             # 6.1.25 (android14-6.1-2023-10) predates --lto-clang in
@@ -244,3 +252,11 @@ runs:
           sed -i '1a #ifndef VMA_PAD_START\n#define VMA_PAD_START(vma) ((vma)->vm_end)\n#endif' fs/proc/task_mmu.c
           echo "Added VMA_PAD_START fallback definition to fs/proc/task_mmu.c"
         fi
+
+        # Audited 5.15 correctness fixes + mandatory fail-loud putname(fname) check
+        # in vfs_statx() so the names_cache slab leak cannot silently return.
+        case "${{ inputs.version }}" in
+          android13-5.15|android14-5.15)
+            python3 "${{ github.workspace }}/.github/scripts/susfs_515_audit_fixes.py" "$PWD"
+            ;;
+        esac
