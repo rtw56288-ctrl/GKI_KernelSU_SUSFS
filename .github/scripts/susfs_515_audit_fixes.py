@@ -14,8 +14,9 @@ Covers:
   - fs/namespace.c & fs/statfs.c:
       * Unlock mount_lock before mntput() in susfs_get_non_sus_vfsmnt_from_vfsmnt();
         return NULL if fallback vfsmnt cannot be pinned; check NULL in vfs_statfs().
-      * Fast-skip susfs_get_non_sus_vfsmnt_from_vfsmnt() when mnt_id < DEFAULT_KSU_MNT_ID
-        (+ #include "mount.h" in statfs.c so real_mount() compiles).
+      * Fast-skip susfs_get_non_sus_vfsmnt_from_vfsmnt() via susfs_is_mnt_id_ksu()
+        defined in fs/namespace.c (avoids #include "mount.h" in fs/statfs.c, which
+        otherwise changed vfs_statfs's genksyms ABI CRC!).
       * 5th-audit VFS: set VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT in the unshared
         allocator and clear it on clone_mnt()'s flags copy (mnt_id ida leak /
         wrong ida_free on the out_free path).
@@ -244,19 +245,29 @@ def patch_namespace_statfs(tree: pathlib.Path) -> None:
         "\t}",
         "fs/namespace.c susfs_get_non_sus_vfsmnt unlock+refcount",
     )
-    if c:
+    ns, c_helper = replace_once(
+        ns,
+        "/* - To retrieve the non sus vfsmount from vfsmount, takes a reference on &mnt->mnt and mnt->mnt.mnt_root */",
+        "/* - Fast-path check for fs/statfs.c without pulling mount.h into genksyms CRC */\n"
+        "bool susfs_is_mnt_id_ksu(struct vfsmount *vfsmnt) {\n"
+        "\treturn real_mount(vfsmnt)->mnt_id >= DEFAULT_KSU_MNT_ID;\n"
+        "}\n\n"
+        "/* - To retrieve the non sus vfsmount from vfsmount, takes a reference on &mnt->mnt and mnt->mnt.mnt_root */",
+        "fs/namespace.c add susfs_is_mnt_id_ksu helper",
+    )
+    if c or c_helper:
         ns_p.write_text(ns, encoding="utf-8")
 
     sf_p = tree / "fs/statfs.c"
     sf = sf_p.read_text(encoding="utf-8")
-    # real_mount() lives in fs/mount.h, which statfs.c does not include;
-    # without this the mnt_id fast-skip below fails to compile.
+    # Do NOT include "mount.h" in fs/statfs.c: it expands struct mount/vfsmount
+    # for genksyms and alters the exported vfs_statfs symbol CRC (breaks GKI ABI gate!).
     sf, c2 = replace_once(
         sf,
-        '#include "internal.h"\n',
-        '#include "internal.h"\n'
-        '#include "mount.h" /* real_mount() for the SUSFS mnt_id fast-skip below */\n',
-        "fs/statfs.c include mount.h for real_mount()",
+        "extern struct vfsmount *susfs_get_non_sus_vfsmnt_from_vfsmnt(struct vfsmount *vfsmnt);",
+        "extern bool susfs_is_mnt_id_ksu(struct vfsmount *vfsmnt);\n"
+        "extern struct vfsmount *susfs_get_non_sus_vfsmnt_from_vfsmnt(struct vfsmount *vfsmnt);",
+        "fs/statfs.c extern susfs_is_mnt_id_ksu()",
     )
     if c2:
         sf_p.write_text(sf, encoding="utf-8")
@@ -275,7 +286,7 @@ def patch_namespace_statfs(tree: pathlib.Path) -> None:
         "\t\t\treturn error;\n"
         "\t\t}",
         "\tif (likely(susfs_is_current_proc_umounted()) &&\n"
-        "\t    real_mount(path->mnt)->mnt_id >= DEFAULT_KSU_MNT_ID) {\n"
+        "\t    susfs_is_mnt_id_ksu(path->mnt)) {\n"
         "\t\tstruct vfsmount *no_sus_vfsmnt = susfs_get_non_sus_vfsmnt_from_vfsmnt(path->mnt);\n"
         "\t\tif (!no_sus_vfsmnt || path->mnt == no_sus_vfsmnt) {\n"
         "\t\t\tif (no_sus_vfsmnt) {\n"
