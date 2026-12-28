@@ -489,6 +489,66 @@ def main() -> None:
         "extras.c pr_debug in slow_avc_audit",
     )
 
+    # 16. runtime/ksud.h + runtime/ksud_integration.c: align ksu_handle_sys_read()
+    # signature with fs/read_write.c (1-arg call from SUSFS 5.15 patch).
+    try_replace_once(
+        root / "runtime/ksud.h",
+        "void ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);",
+        "void ksu_handle_sys_read(unsigned int fd);",
+        "ksud.h align ksu_handle_sys_read signature",
+    )
+    try_replace_once(
+        root / "runtime/ksud_integration.c",
+        "void ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr)\n",
+        "void ksu_handle_sys_read(unsigned int fd)\n",
+        "ksud_integration.c align ksu_handle_sys_read definition",
+    )
+    try_replace_once(
+        root / "runtime/ksud_integration.c",
+        "    ksu_handle_sys_read(fd, NULL, NULL);",
+        "    ksu_handle_sys_read(fd);",
+        "ksud_integration.c align ksu_handle_sys_read call site",
+    )
+
+    # 17. selinux/selinux.c: prevent SECSID_NULL (0) from matching uninitialized
+    # cached susfs_*_sid before susfs_set_batch_sid() runs during early boot.
+    try_replace_once(
+        root / "selinux/selinux.c",
+        "bool susfs_is_current_zygote_domain(void) {\n"
+        "    return unlikely(current_sid() == susfs_zygote_sid);\n"
+        "}\n\n"
+        "bool susfs_is_current_zygote_next_domain(void) {\n"
+        "    return unlikely(current_sid() == susfs_zygote_next_sid);\n"
+        "}\n\n"
+        "bool susfs_is_current_ksu_domain(void) {\n"
+        "    return unlikely(current_sid() == susfs_ksu_sid);\n"
+        "}\n\n"
+        "bool susfs_is_current_init_domain(void) {\n"
+        "    return unlikely(current_sid() == susfs_init_sid);\n"
+        "}",
+        "bool susfs_is_current_zygote_domain(void) {\n"
+        "    if (unlikely(!susfs_zygote_sid))\n"
+        "        return false;\n"
+        "    return unlikely(current_sid() == susfs_zygote_sid);\n"
+        "}\n\n"
+        "bool susfs_is_current_zygote_next_domain(void) {\n"
+        "    if (unlikely(!susfs_zygote_next_sid))\n"
+        "        return false;\n"
+        "    return unlikely(current_sid() == susfs_zygote_next_sid);\n"
+        "}\n\n"
+        "bool susfs_is_current_ksu_domain(void) {\n"
+        "    if (unlikely(!susfs_ksu_sid))\n"
+        "        return false;\n"
+        "    return unlikely(current_sid() == susfs_ksu_sid);\n"
+        "}\n\n"
+        "bool susfs_is_current_init_domain(void) {\n"
+        "    if (unlikely(!susfs_init_sid))\n"
+        "        return false;\n"
+        "    return unlikely(current_sid() == susfs_init_sid);\n"
+        "}",
+        "selinux.c guard uninitialized susfs_*_sid == 0",
+    )
+
 
 if __name__ == "__main__":
     main()

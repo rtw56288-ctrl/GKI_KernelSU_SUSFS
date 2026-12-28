@@ -21,7 +21,7 @@ import os
 import re
 import sys
 
-SYMBOL = re.compile(r"^(?:# )?(CONFIG_[A-Za-z0-9_]+)(?:=.*| is not set)$")
+SYMBOL = re.compile(r"^((?:# )?(CONFIG_[A-Za-z0-9_]+)(?:=[^#\r\n]*| is not set))(?:\s+(#.*))?$")
 KCONFIG_ENTRY = re.compile(r"^[ \t]*(?:menu)?config[ \t]+([A-Za-z0-9_]+)")
 
 NOT_SET = re.compile(r"^(?:# CONFIG_[A-Za-z0-9_]+ is not set|CONFIG_[A-Za-z0-9_]+=n)$")
@@ -118,8 +118,25 @@ def filter_undeclared(symbols: dict[str, str], declared: set[str], label: str) -
 
 
 
+def read_nocheck(dest_path: str) -> set[str]:
+    path = dest_path + ".nocheck"
+    if not os.path.exists(path):
+        return set()
+    with open(path, encoding="utf-8") as fh:
+        return {line.strip() for line in fh if line.strip()}
+
+
+def write_nocheck(dest_path: str, nocheck: set[str]) -> None:
+    path = dest_path + ".nocheck"
+    if nocheck:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(sorted(nocheck)) + "\n")
+    elif os.path.exists(path):
+        os.remove(path)
+
+
 def read_symbols(path: str) -> dict[str, str]:
-    """Existing fragment as symbol -> line, preserving first-appearance order."""
+    """Existing fragment as symbol -> clean line, preserving first-appearance order."""
     symbols: dict[str, str] = {}
     if not os.path.exists(path):
         return symbols
@@ -128,7 +145,7 @@ def read_symbols(path: str) -> dict[str, str]:
             item = line.strip()
             match = SYMBOL.match(item)
             if match:
-                symbols[match.group(1)] = item
+                symbols[match.group(2)] = match.group(1).strip()
     return symbols
 
 
@@ -161,6 +178,7 @@ def main() -> None:
                 kept[key] = f"# {key} is not set"
         with open(args.dest, "w", encoding="utf-8") as fh:
             fh.write("\n".join(kept.values()) + "\n")
+        write_nocheck(args.dest, read_nocheck(args.dest) & set(kept.keys()))
         print(
             f"prune -> {args.dest}: {len(existing) - len(kept)} undeclared dropped, "
             f"{len(kept)} symbol(s) kept"
@@ -180,8 +198,9 @@ def main() -> None:
             lines = fh.read().splitlines()
 
     symbols = read_symbols(args.dest)
+    nocheck = read_nocheck(args.dest)
     before = len(symbols)
-    added = overridden = skipped = 0
+    added = overridden = skipped = nocheck_count = 0
 
     if True:
         for line in lines:
@@ -192,30 +211,40 @@ def main() -> None:
             if not match:
                 skipped += 1
                 continue
-            key = match.group(1)
+            config_line = match.group(1).strip()
+            key = match.group(2)
+            comment = match.group(3) or ""
+            is_nocheck = "nocheck" in comment
             # Kleaf's own check (build/kernel/kleaf/impl/config_utils.bzl) greps
             # .config for the symbol and then blanks the value only for the
             # '# CONFIG_X is not set' spelling, so a literal 'CONFIG_X=n' can
             # never match: .config holds the comment form for a bool that is off
             # and the check compares 'CONFIG_X=n' against ''. Write the form the
-            # checker understands.
-            if item.endswith("=n"):
-                item = f"# {key} is not set"
-            if key in symbols:
-                if symbols[key] != item:
-                    print(f"note: {label} overrides {key}: {symbols[key]} -> {item}")
-                    overridden += 1
-                symbols[key] = item
+            # checker understands, and strip trailing comments so merge_config.sh
+            # honours the entry while sidecar .nocheck preserves verify skip.
+            if config_line.endswith("=n"):
+                config_line = f"# {key} is not set"
+            if is_nocheck:
+                nocheck.add(key)
+                nocheck_count += 1
             else:
-                symbols[key] = item
+                nocheck.discard(key)
+            if key in symbols:
+                if symbols[key] != config_line:
+                    print(f"note: {label} overrides {key}: {symbols[key]} -> {config_line}")
+                    overridden += 1
+                symbols[key] = config_line
+            else:
+                symbols[key] = config_line
                 added += 1
 
     with open(args.dest, "w", encoding="utf-8") as fh:
         fh.write("\n".join(symbols.values()) + "\n")
+    write_nocheck(args.dest, nocheck)
 
     print(
         f"{label} -> {args.dest}: +{added} new, {overridden} overridden, "
-        f"{skipped} non-config line(s) skipped, "
+        f"{nocheck_count} nocheck tracked, {skipped} non-config line(s) skipped, "
         f"{len(symbols)} symbol(s) total (was {before})"
     )
 

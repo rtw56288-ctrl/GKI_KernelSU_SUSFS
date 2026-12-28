@@ -13,10 +13,19 @@ Usage: verify_fragment.py <fragment> [<fragment> ...] --config <path>
 """
 
 import argparse
+import os
 import re
 import sys
 
-SYMBOL = re.compile(r"^(?:# )?(CONFIG_[A-Za-z0-9_]+)(?:=(.*)| is not set)$")
+SYMBOL = re.compile(r"^((?:# )?(CONFIG_[A-Za-z0-9_]+)(?:=([^#\r\n]*)| is not set))(?:\s+(#.*))?$")
+
+
+def load_nocheck(fragment_path: str) -> set[str]:
+    sidecar = fragment_path + ".nocheck"
+    if not os.path.exists(sidecar):
+        return set()
+    with open(sidecar, encoding="utf-8") as fh:
+        return {line.strip() for line in fh if line.strip()}
 
 
 def parse_config(path: str) -> dict[str, str]:
@@ -26,22 +35,27 @@ def parse_config(path: str) -> dict[str, str]:
             item = line.strip()
             match = SYMBOL.match(item)
             if match:
-                values[match.group(1)] = match.group(2) if match.group(2) is not None else "n"
+                val = match.group(3)
+                values[match.group(2)] = val.strip() if val is not None else "n"
     return values
 
 
-def parse_fragment(path: str) -> list[tuple[str, str, str]]:
-    """Returns (symbol, expected value, raw line) for every checkable entry."""
-    entries: list[tuple[str, str, str]] = []
+def parse_fragment(path: str, sidecar_nocheck: set[str] | None = None) -> list[tuple[str, str, str, bool]]:
+    """Returns (symbol, expected value, clean line, is_nocheck) for every entry."""
+    nocheck = sidecar_nocheck if sidecar_nocheck is not None else set()
+    entries: list[tuple[str, str, str, bool]] = []
     with open(path, encoding="utf-8") as fh:
         for line in fh:
             item = line.strip()
-            if "nocheck" in item:
-                continue
             match = SYMBOL.match(item)
             if not match:
                 continue
-            entries.append((match.group(1), match.group(2) if match.group(2) is not None else "n", item))
+            clean = match.group(1).strip()
+            symbol = match.group(2)
+            val = match.group(3)
+            comment = match.group(4) or ""
+            is_nocheck = ("nocheck" in comment) or (symbol in nocheck)
+            entries.append((symbol, val.strip() if val is not None else "n", clean, is_nocheck))
     return entries
 
 
@@ -58,8 +72,13 @@ def main() -> None:
     missing: list[str] = []
     wrong: list[str] = []
     checked = 0
+    skipped = 0
     for fragment in args.fragments:
-        for symbol, expected, raw in parse_fragment(fragment):
+        nocheck = load_nocheck(fragment)
+        for symbol, expected, raw, is_nocheck in parse_fragment(fragment, nocheck):
+            if is_nocheck:
+                skipped += 1
+                continue
             checked += 1
             if symbol not in actual:
                 # =n is satisfied by absence: a symbol the tree never declares cannot
@@ -71,8 +90,13 @@ def main() -> None:
 
     # Every entry, so the log shows the comparison rather than only its verdict.
     for fragment in args.fragments:
-        for symbol, expected, _raw in parse_fragment(fragment):
+        nocheck = load_nocheck(fragment)
+        for symbol, expected, _raw, is_nocheck in parse_fragment(fragment, nocheck):
             got = actual.get(symbol)
+            if is_nocheck:
+                state = "absent" if got is None else got
+                print(f"  skip     {symbol}: wanted {expected}, .config has {state} (nocheck)")
+                continue
             if got is None:
                 # A request for =n is satisfied by the symbol being absent: an
                 # undeclared symbol cannot appear in .config at all, and that is the
@@ -88,10 +112,10 @@ def main() -> None:
 
 
     if wrong or missing:
-        print(f"FRAGMENT CHECK FAILED: {len(wrong)} wrong, {len(missing)} missing of {checked} entr(ies)")
+        print(f"FRAGMENT CHECK FAILED: {len(wrong)} wrong, {len(missing)} missing of {checked} entr(ies) ({skipped} nocheck skipped)")
         sys.exit(1)
 
-    print(f"FRAGMENT CHECK OK: all {checked} entries present with the requested value")
+    print(f"FRAGMENT CHECK OK: all {checked} entries present with the requested value ({skipped} nocheck skipped)")
 
 
 if __name__ == "__main__":

@@ -1417,20 +1417,44 @@ def patch_susfs_c(tree: pathlib.Path) -> None:
     )
     changed |= c
 
-    # 12. Fix sdcard monitor mark leak, double path_put, group leak on fail, re-entry
+    # 12. Fix sdcard monitor mark leak, missing .free_mark (NULL call crash
+    # 5s after /data/media/0/Android is touched!), missing wait before group
+    # destroy (UAF under KASAN_HW_TAGS), double path_put, group leak on fail,
+    # and re-entry.
     t, c = replace_once(
         t,
         "\tgrp = xchg(&susfs_fsnotify_group, NULL);\n"
         "\tif (grp)\n"
         "\t\tfsnotify_destroy_group(grp);",
-        "\tif (susfs_watch_dir_data_media_0.mark) {\n"
-        "\t\tfsnotify_put_mark(susfs_watch_dir_data_media_0.mark);\n"
-        "\t\tsusfs_watch_dir_data_media_0.mark = NULL;\n"
-        "\t}\n"
         "\tgrp = xchg(&susfs_fsnotify_group, NULL);\n"
+        "\t{\n"
+        "\t\tstruct fsnotify_mark *mark = xchg(&susfs_watch_dir_data_media_0.mark, NULL);\n"
+        "\t\tif (mark) {\n"
+        "\t\t\tif (grp)\n"
+        "\t\t\t\tfsnotify_destroy_mark(mark, grp);\n"
+        "\t\t\tfsnotify_put_mark(mark);\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\tfsnotify_wait_marks_destroyed();\n"
         "\tif (grp)\n"
         "\t\tfsnotify_destroy_group(grp);",
-        "fs/susfs.c fix sdcard mark leak in cleanup",
+        "fs/susfs.c fix sdcard mark leak + wait_marks_destroyed in cleanup",
+    )
+    changed |= c
+    t, c = replace_once(
+        t,
+        "static const struct fsnotify_ops fsnotify_ops = {\n"
+        "\t.handle_inode_event = susfs_handle_sdcard_inode_event,\n"
+        "};",
+        "static void susfs_free_mark(struct fsnotify_mark *mark)\n"
+        "{\n"
+        "\tkfree(mark);\n"
+        "}\n\n"
+        "static const struct fsnotify_ops fsnotify_ops = {\n"
+        "\t.handle_inode_event = susfs_handle_sdcard_inode_event,\n"
+        "\t.free_mark = susfs_free_mark,\n"
+        "};",
+        "fs/susfs.c add CFI-safe .free_mark callback to fsnotify_ops",
     )
     changed |= c
     t, c = replace_once(
@@ -1490,6 +1514,7 @@ def patch_susfs_c(tree: pathlib.Path) -> None:
         "\tret = watch_one_dir(&susfs_watch_dir_data_media_0);\n"
         "\tif (ret) {\n"
         "\t\tstruct fsnotify_group *grp = xchg(&susfs_fsnotify_group, NULL);\n"
+        "\t\tfsnotify_wait_marks_destroyed();\n"
         "\t\tif (grp)\n"
         "\t\t\tfsnotify_destroy_group(grp);\n"
         "\t\tif (static_key_enabled(&susfs_is_sdcard_android_data_not_decrypted))\n"
@@ -1558,14 +1583,46 @@ def patch_susfs_c(tree: pathlib.Path) -> None:
     changed |= c
 
     # 15. Round-6 perf optimizations (no security tradeoff):
-    # (a) susfs_spoof_uname(): memcpy fixed 65B buffer instead of strscpy() inside seqlock
+    # (a) susfs_spoof_uname(): selective allowlist (root / ksu_domain /
+    # allowlisted apps see real branded uname; regular apps see spoofed uname)
+    # + bounded strscpy(min(sizeof(dst), sizeof(src))) inside seqlock so we
+    # never OOB even if st_susfs_uname.{release,version} is 64B vs 65B.
     t, c = replace_once(
         t,
+        "void susfs_spoof_uname(struct new_utsname* tmp) {\n"
+        "\tunsigned seq;\n"
+        "\n"
+        "\tdo {\n"
+        "\t\tseq = read_seqbegin(&susfs_uname_seqlock);\n"
         "\t\tstrscpy(tmp->release, my_uname.release, __NEW_UTS_LEN);\n"
-        "\t\tstrscpy(tmp->version, my_uname.version, __NEW_UTS_LEN);",
-        "\t\tmemcpy(tmp->release, my_uname.release, sizeof(tmp->release));\n"
-        "\t\tmemcpy(tmp->version, my_uname.version, sizeof(tmp->version));",
-        "fs/susfs.c susfs_spoof_uname memcpy inside seqlock",
+        "\t\tstrscpy(tmp->version, my_uname.version, __NEW_UTS_LEN);\n"
+        "\t} while (read_seqretry(&susfs_uname_seqlock, seq));\n"
+        "}",
+        "extern bool __ksu_is_allow_uid_for_current(uid_t uid);\n\n"
+        "void susfs_spoof_uname(struct new_utsname* tmp) {\n"
+        "\tunsigned seq;\n"
+        "\tuid_t uid;\n"
+        "\n"
+        "\tif (unlikely(!tmp))\n"
+        "\t\treturn;\n"
+        "\n"
+        "\tuid = current_uid().val;\n"
+        "\tif (uid == 0 || susfs_is_current_ksu_domain())\n"
+        "\t\treturn;\n"
+        "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+        "\tif (susfs_is_uid_allowed_for_sus_path(uid))\n"
+        "\t\treturn;\n"
+        "#endif\n"
+        "\tif (__ksu_is_allow_uid_for_current(uid))\n"
+        "\t\treturn;\n"
+        "\n"
+        "\tdo {\n"
+        "\t\tseq = read_seqbegin(&susfs_uname_seqlock);\n"
+        "\t\tstrscpy(tmp->release, my_uname.release, min(sizeof(tmp->release), sizeof(my_uname.release)));\n"
+        "\t\tstrscpy(tmp->version, my_uname.version, min(sizeof(tmp->version), sizeof(my_uname.version)));\n"
+        "\t} while (read_seqretry(&susfs_uname_seqlock, seq));\n"
+        "}",
+        "fs/susfs.c susfs_spoof_uname allowlist + bounded strscpy inside seqlock",
     )
     changed |= c
 
