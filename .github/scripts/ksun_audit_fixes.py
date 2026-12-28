@@ -17,10 +17,13 @@ def try_replace_once(path: pathlib.Path, old: str, new: str, label: str) -> None
         print(f"  ksun-fix: {label}: file missing ({path.name}), skipped")
         return
     text = path.read_text(encoding="utf-8")
-    if new in text:
+    if new and new in text:
         print(f"  ksun-fix: {label}: already applied")
         return
     count = text.count(old)
+    if count == 0 and not new:
+        print(f"  ksun-fix: {label}: already removed")
+        return
     if count != 1:
         print(f"  ksun-fix: {label}: WARNING anchor matched {count}x (upstream changed?), skipped")
         return
@@ -221,6 +224,269 @@ def main() -> None:
         "                l1 = &(tcontext->range.level[0]);\n"
         "                l2 = &(tcontext->range.level[1]);",
         "selinux_hide.c fix CEXPR_L2H2 typo",
+    )
+
+    # 9. manager/apk_sign.c: fast ZIP EOCD scan (1-2 reads instead of up to 65536x 2-byte reads)
+    try_replace_once(
+        root / "manager/apk_sign.c",
+        "#include <linux/slab.h>\n",
+        "#include <linux/slab.h>\n#include <linux/mm.h>\n",
+        "apk_sign.c include linux/mm.h for kvmalloc",
+    )
+    try_replace_once(
+        root / "manager/apk_sign.c",
+        "\t// https://en.wikipedia.org/wiki/Zip_(file_format)#End_of_central_directory_record_(EOCD)\n"
+        "\tfor (i = 0;; ++i) {\n"
+        "\t\tunsigned short comment_size;\n"
+        "\t\tu32 magic;\n"
+        "\t\tpos = file_size - i - 2;\n"
+        "\t\tif (!read_exact(fp, &comment_size, sizeof(comment_size), &pos, file_size))\n"
+        "\t\t\tgoto clean;\n"
+        "\t\tif (comment_size == i) {\n"
+        "\t\t\tpos -= 22;\n"
+        "\t\t\tif (!read_exact(fp, &magic, sizeof(magic), &pos, file_size))\n"
+        "\t\t\t\tgoto clean;\n"
+        "\t\t\tif (magic == 0x06054b50) {\n"
+        "\t\t\t\teocd_offset = pos - sizeof(magic);\n"
+        "\t\t\t\tbreak;\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t\tif (i == 0xffff) {\n"
+        "\t\t\tpr_info(\"error: cannot find eocd\\n\");\n"
+        "\t\t\tgoto clean;\n"
+        "\t\t}\n"
+        "\t}",
+        "\t// Fast ZIP EOCD scan: check last 22 bytes first, else single tail read\n"
+        "\tif (file_size < 22) {\n"
+        "\t\tpr_info(\"error: cannot find eocd\\n\");\n"
+        "\t\tgoto clean;\n"
+        "\t}\n"
+        "\t{\n"
+        "\t\tsize_t tail_len = (size_t)min_t(loff_t, file_size, 65557);\n"
+        "\t\tunsigned char *tail = kvmalloc(tail_len, GFP_KERNEL);\n"
+        "\t\tbool found_eocd = false;\n"
+        "\t\tloff_t tail_off = file_size - tail_len;\n"
+        "\t\tif (!tail)\n"
+        "\t\t\tgoto clean;\n"
+        "\t\tpos = tail_off;\n"
+        "\t\tif (read_exact(fp, tail, tail_len, &pos, file_size)) {\n"
+        "\t\t\tfor (i = 0; i <= 0xffff && (size_t)(i + 22) <= tail_len; ++i) {\n"
+        "\t\t\t\tsize_t off = tail_len - i - 22;\n"
+        "\t\t\t\tu16 comment_size = (u16)tail[off + 20] | ((u16)tail[off + 21] << 8);\n"
+        "\t\t\t\tu32 magic = (u32)tail[off] | ((u32)tail[off + 1] << 8) |\n"
+        "\t\t\t\t\t    ((u32)tail[off + 2] << 16) | ((u32)tail[off + 3] << 24);\n"
+        "\t\t\t\tif (comment_size == (u16)i && magic == 0x06054b50) {\n"
+        "\t\t\t\t\teocd_offset = tail_off + off;\n"
+        "\t\t\t\t\tfound_eocd = true;\n"
+        "\t\t\t\t\tbreak;\n"
+        "\t\t\t\t}\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t\tkvfree(tail);\n"
+        "\t\tif (!found_eocd) {\n"
+        "\t\t\tpr_info(\"error: cannot find eocd\\n\");\n"
+        "\t\t\tgoto clean;\n"
+        "\t\t}\n"
+        "\t}",
+        "apk_sign.c fast tail-buffered ZIP EOCD scan",
+    )
+
+    # 10. manager/throne_tracker.c: buffered packages.list read instead of 1-byte reads
+    try_replace_once(
+        root / "manager/throne_tracker.c",
+        "#include <linux/slab.h>\n",
+        "#include <linux/slab.h>\n#include <linux/mm.h>\n",
+        "throne_tracker.c include linux/mm.h for kvmalloc",
+    )
+    try_replace_once(
+        root / "manager/throne_tracker.c",
+        "\tchar chr = 0;\n"
+        "\tloff_t pos = 0;\n"
+        "\tloff_t line_start = 0;\n"
+        "\tchar buf[KSU_MAX_PACKAGE_NAME];\n"
+        "\tfor (;;) {\n"
+        "\t\tssize_t count = kernel_read(fp, &chr, sizeof(chr), &pos);\n"
+        "\t\tif (count != sizeof(chr))\n"
+        "\t\t\tbreak;\n"
+        "\t\tif (chr != '\\n')\n"
+        "\t\t\tcontinue;\n"
+        "\n"
+        "\t\tcount = kernel_read(fp, buf, sizeof(buf) - 1, &line_start);\n"
+        "\t\tif (count <= 0) {\n"
+        "\t\t\tbreak;\n"
+        "\t\t}\n"
+        "\t\tbuf[count] = '\\0';\n"
+        "\n"
+        "\t\tstruct uid_data *data = kzalloc(sizeof(*data), GFP_KERNEL);\n"
+        "\t\tif (!data) {\n"
+        "\t\t\tfilp_close(fp, 0);\n"
+        "\t\t\tgoto out;\n"
+        "\t\t}\n"
+        "\n"
+        "\t\tchar *tmp = buf;\n"
+        "\t\tconst char *delim = \" \";\n"
+        "\t\tchar *package = strsep(&tmp, delim);\n"
+        "\t\tchar *uid = strsep(&tmp, delim);\n"
+        "\t\tif (!uid || !package) {\n"
+        "\t\t\tkfree(data);\n"
+        "\t\t\tpr_err(\"update_uid: package or uid is NULL!\\n\");\n"
+        "\t\t\tbreak;\n"
+        "\t\t}\n"
+        "\n"
+        "\t\tu32 res;\n"
+        "\t\tif (kstrtou32(uid, 10, &res)) {\n"
+        "\t\t\tkfree(data);\n"
+        "\t\t\tpr_err(\"update_uid: uid parse err\\n\");\n"
+        "\t\t\tbreak;\n"
+        "\t\t}\n"
+        "\t\tdata->uid = res;\n"
+        "\t\tstrscpy(data->package, package, sizeof(data->package));\n"
+        "\t\tlist_add_tail(&data->list, &uid_list);\n"
+        "\t\t// reset line start\n"
+        "\t\tline_start = pos;\n"
+        "\t}",
+        "\tloff_t fsize = i_size_read(file_inode(fp));\n"
+        "\tif (fsize <= 0 || fsize > (4 << 20)) {\n"
+        "\t\tfilp_close(fp, 0);\n"
+        "\t\tgoto out;\n"
+        "\t}\n"
+        "\tchar *fbuf = kvmalloc((size_t)fsize + 1, GFP_KERNEL);\n"
+        "\tif (!fbuf) {\n"
+        "\t\tfilp_close(fp, 0);\n"
+        "\t\tgoto out;\n"
+        "\t}\n"
+        "\tloff_t pos = 0;\n"
+        "\tssize_t total = 0;\n"
+        "\twhile (total < fsize) {\n"
+        "\t\tssize_t r = kernel_read(fp, fbuf + total, (size_t)(fsize - total), &pos);\n"
+        "\t\tif (r <= 0)\n"
+        "\t\t\tbreak;\n"
+        "\t\ttotal += r;\n"
+        "\t}\n"
+        "\tfbuf[total] = '\\0';\n"
+        "\tchar *cursor = fbuf;\n"
+        "\tchar *line;\n"
+        "\twhile ((line = strsep(&cursor, \"\\n\")) != NULL) {\n"
+        "\t\tif (!*line)\n"
+        "\t\t\tcontinue;\n"
+        "\t\tchar *tmp = line;\n"
+        "\t\tchar *package = strsep(&tmp, \" \");\n"
+        "\t\tchar *uid = strsep(&tmp, \" \");\n"
+        "\t\tif (!uid || !package) {\n"
+        "\t\t\tpr_err(\"update_uid: package or uid is NULL!\\n\");\n"
+        "\t\t\tbreak;\n"
+        "\t\t}\n"
+        "\t\tu32 res;\n"
+        "\t\tif (kstrtou32(uid, 10, &res)) {\n"
+        "\t\t\tpr_err(\"update_uid: uid parse err\\n\");\n"
+        "\t\t\tbreak;\n"
+        "\t\t}\n"
+        "\t\tstruct uid_data *data = kzalloc(sizeof(*data), GFP_KERNEL);\n"
+        "\t\tif (!data) {\n"
+        "\t\t\tkvfree(fbuf);\n"
+        "\t\t\tfilp_close(fp, 0);\n"
+        "\t\t\tgoto out;\n"
+        "\t\t}\n"
+        "\t\tdata->uid = res;\n"
+        "\t\tstrscpy(data->package, package, sizeof(data->package));\n"
+        "\t\tlist_add_tail(&data->list, &uid_list);\n"
+        "\t}\n"
+        "\tkvfree(fbuf);",
+        "throne_tracker.c buffered packages.list read",
+    )
+
+    # 11. feature/sucompat.c: strcmp (no OOB past NUL) + check no_su before strlen + pr_debug
+    try_replace_once(
+        root / "feature/sucompat.c",
+        "            size_t len = strlen(filename->name);\n"
+        "            if (likely(!ksu_is_zygote_or_adbd(filename->name, len)) &&\n"
+        "                        !susfs_is_current_proc_no_su())\n"
+        "            {\n"
+        "                pr_info(\"susfs: mark no sucompat checks for pid: '%d', exec: '%s'\\n\", current->pid, filename->name);",
+        "            if (!susfs_is_current_proc_no_su() &&\n"
+        "                likely(!ksu_is_zygote_or_adbd(filename->name, strlen(filename->name))))\n"
+        "            {\n"
+        "                pr_debug(\"susfs: mark no sucompat checks for pid: '%d', exec: '%s'\\n\", current->pid, filename->name);",
+        "sucompat.c skip strlen when no_su + pr_debug",
+    )
+    for fn_old, fn_new, lbl in [
+        ("memcmp(filename->name, su_path, sizeof(su_path))", "strcmp(filename->name, su_path)", "sucompat.c execve strcmp"),
+        ("memcmp((*filename)->name, su_path, sizeof(su_path))", "strcmp((*filename)->name, su_path)", "sucompat.c faccessat/stat strcmp"),
+    ]:
+        p_su = root / "feature/sucompat.c"
+        if p_su.is_file():
+            txt = p_su.read_text(encoding="utf-8")
+            if fn_old in txt:
+                p_su.write_text(txt.replace(fn_old, fn_new), encoding="utf-8")
+                print(f"  ksun-fix: {lbl}: applied ({txt.count(fn_old)}x)")
+
+    # 12. sulog/event.c: cap arg loop (DoS fix) + GFP_KERNEL in sleepable dump
+    try_replace_once(
+        root / "sulog/event.c",
+        "#define KSU_SULOG_MAX_ARG_STRINGS 0x7FFFFFFF",
+        "#define KSU_SULOG_MAX_ARG_STRINGS 256",
+        "sulog/event.c cap KSU_SULOG_MAX_ARG_STRINGS to 256",
+    )
+    try_replace_once(
+        root / "sulog/event.c",
+        "    local_buf = kmalloc(sizeof(compat_sulog_buf), GFP_ATOMIC);",
+        "    local_buf = kmalloc(sizeof(compat_sulog_buf), GFP_KERNEL);",
+        "sulog/event.c GFP_KERNEL in compat_dump",
+    )
+
+    # 13. feature/adb_root.c: drop strstr + pr_info spam on every execve
+    try_replace_once(
+        root / "feature/adb_root.c",
+        "    if (strstr(filename, \"adbd\"))\n"
+        "        pr_info(\"is_exec_adbd() => filename: %s\\n\", filename);\n\n",
+        "",
+        "adb_root.c remove strstr+pr_info on every execve",
+    )
+
+    # 14. hook/setuid_hook.c: cache current_cred() once instead of 3x
+    try_replace_once(
+        root / "hook/setuid_hook.c",
+        "int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid)\n"
+        "{\n"
+        "    uid_t cur_uid = current_uid().val;\n"
+        "\n"
+        "    if (cur_uid != 0)\n"
+        "        return 0;\n"
+        "\n"
+        "    // We only interest in process spwaned by zygote or zygote_next\n"
+        "    if (susfs_is_sid_equal(current_cred(), susfs_zygote_sid))\n"
+        "        return handle_zygote_setresuid(ruid);\n"
+        "\n"
+        "    if (susfs_is_sid_equal(current_cred(), susfs_zygote_next_sid))\n"
+        "        return handle_zygote_next_setresuid(ruid);\n"
+        "\n"
+        "    return 0;\n"
+        "}",
+        "int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid)\n"
+        "{\n"
+        "    const struct cred *cred = current_cred();\n"
+        "\n"
+        "    if (cred->uid.val != 0)\n"
+        "        return 0;\n"
+        "\n"
+        "    // We only interest in process spwaned by zygote or zygote_next\n"
+        "    if (susfs_is_sid_equal(cred, susfs_zygote_sid))\n"
+        "        return handle_zygote_setresuid(ruid);\n"
+        "\n"
+        "    if (susfs_is_sid_equal(cred, susfs_zygote_next_sid))\n"
+        "        return handle_zygote_next_setresuid(ruid);\n"
+        "\n"
+        "    return 0;\n"
+        "}",
+        "setuid_hook.c cache current_cred() once",
+    )
+
+    # 15. extras.c: pr_debug instead of pr_info inside slow_avc_audit
+    try_replace_once(
+        root / "extras.c",
+        "\t\tpr_info(\"avc_spoof/slow_avc_audit: replacing su_sid: %u with priv_app_sid: %u\\n\", su_sid, priv_app_sid);",
+        "\t\tpr_debug(\"avc_spoof/slow_avc_audit: replacing su_sid: %u with priv_app_sid: %u\\n\", su_sid, priv_app_sid);",
+        "extras.c pr_debug in slow_avc_audit",
     )
 
 

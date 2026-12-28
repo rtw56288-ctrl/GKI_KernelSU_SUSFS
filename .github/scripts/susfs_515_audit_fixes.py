@@ -133,6 +133,35 @@ def patch_stat(tree: pathlib.Path) -> None:
     check_vfs_statx_putname(t)
     t, c = replace_once(
         t,
+        "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+        "extern bool susfs_is_inode_sus_kstat(struct inode *inode, bool *out_is_fuse);\n"
+        "extern void susfs_sus_kstat_spoof_generic_fillattr(struct inode *inode, struct kstat *stat, u32 result_mask);\n"
+        "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT",
+        "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+        "extern struct static_key_false susfs_has_sus_kstat;\n"
+        "extern bool susfs_is_inode_sus_kstat(struct inode *inode, bool *out_is_fuse);\n"
+        "extern void susfs_sus_kstat_spoof_generic_fillattr(struct inode *inode, struct kstat *stat, u32 result_mask);\n"
+        "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT",
+        "fs/stat.c extern susfs_has_sus_kstat",
+    )
+    if c:
+        p.write_text(t, encoding="utf-8")
+        t = p.read_text(encoding="utf-8")
+    t, c = replace_once(
+        t,
+        "\tif (susfs_is_current_app_uid()) {\n"
+        "\t\tbool is_fuse = false;\n"
+        "\t\tif (susfs_is_inode_sus_kstat(d_backing_inode(path->dentry), &is_fuse)) {",
+        "\tif (static_branch_unlikely(&susfs_has_sus_kstat) && susfs_is_current_app_uid()) {\n"
+        "\t\tbool is_fuse = false;\n"
+        "\t\tif (susfs_is_inode_sus_kstat(d_backing_inode(path->dentry), &is_fuse)) {",
+        "fs/stat.c gate vfs_getattr_nosec with susfs_has_sus_kstat",
+    )
+    if c:
+        p.write_text(t, encoding="utf-8")
+        t = p.read_text(encoding="utf-8")
+    t, c = replace_once(
+        t,
         "\t\t\tif (!is_fuse) {\n"
         "\t\t\t\tstat->mnt_id = real_mount(path->mnt)->mnt_id;\n"
         "\t\t\t\tstat->result_mask |= STATX_SUS_KSTAT;\n"
@@ -956,11 +985,10 @@ def patch_susfs_c(tree: pathlib.Path) -> None:
         "\t\tset_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);\n"
         "\t\tSUSFS_LOGI(\"flagged AS_FLAGS_SUS_PATH on pathname: '%s', fi->nodeid:",
         "\t\tset_bit(AS_FLAGS_SUS_PATH, &fi->inode.i_mapping->flags);\n"
-        "\t\tset_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);\n"
         "\t\tif (!static_key_enabled(&susfs_has_sus_path))\n"
         "\t\t\tstatic_branch_enable(&susfs_has_sus_path);\n"
         "\t\tSUSFS_LOGI(\"flagged AS_FLAGS_SUS_PATH on pathname: '%s', fi->nodeid:",
-        "fs/susfs.c enable susfs_has_sus_path (fuse)",
+        "fs/susfs.c enable susfs_has_sus_path (fuse) + drop dup set_bit",
     )
     changed |= c
     t, c = replace_once(
@@ -1526,6 +1554,105 @@ def patch_susfs_c(tree: pathlib.Path) -> None:
         "spoofed_size: '%llu'",
         2,
         "fs/susfs.c spoofed_size %u -> %llu in kstat logs",
+    )
+    changed |= c
+
+    # 15. Round-6 perf optimizations (no security tradeoff):
+    # (a) susfs_spoof_uname(): memcpy fixed 65B buffer instead of strscpy() inside seqlock
+    t, c = replace_once(
+        t,
+        "\t\tstrscpy(tmp->release, my_uname.release, __NEW_UTS_LEN);\n"
+        "\t\tstrscpy(tmp->version, my_uname.version, __NEW_UTS_LEN);",
+        "\t\tmemcpy(tmp->release, my_uname.release, sizeof(tmp->release));\n"
+        "\t\tmemcpy(tmp->version, my_uname.version, sizeof(tmp->version));",
+        "fs/susfs.c susfs_spoof_uname memcpy inside seqlock",
+    )
+    changed |= c
+
+    # (b) Guard run_sus_path_loop set_bit with test_bit (avoid dirtying shared cacheline)
+    t, c = replace_once(
+        t,
+        "\t\t\t\tset_bit(AS_FLAGS_SUS_PATH, &fi->inode.i_mapping->flags);\n"
+        "\t\t\t\tset_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);",
+        "\t\t\t\tif (!test_bit(AS_FLAGS_SUS_PATH, &fi->inode.i_mapping->flags))\n"
+        "\t\t\t\t\tset_bit(AS_FLAGS_SUS_PATH, &fi->inode.i_mapping->flags);",
+        "fs/susfs.c test_bit before set_bit in run_sus_path_loop (fuse)",
+    )
+    changed |= c
+    t, c = replace_once(
+        t,
+        "\t\t\t} else {\n"
+        "\t\t\t\tset_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);",
+        "\t\t\t} else {\n"
+        "\t\t\t\tif (!test_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags))\n"
+        "\t\t\t\t\tset_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);",
+        "fs/susfs.c test_bit before set_bit in run_sus_path_loop (non-fuse)",
+    )
+    changed |= c
+
+    # (c) Drop unnecessary __GFP_ZERO on 65 KiB+ buffers immediately overwritten
+    t, c = replace_exact_count(
+        t,
+        "kvmalloc(sizeof(*info), GFP_KERNEL | __GFP_ZERO)",
+        "kvmalloc(sizeof(*info), GFP_KERNEL)",
+        2,
+        "fs/susfs.c drop __GFP_ZERO on 65KiB uid_filter info",
+    )
+    changed |= c
+    t, c = replace_exact_count(
+        t,
+        "kvmalloc(app_str_len + 1, GFP_KERNEL | __GFP_ZERO)",
+        "kvmalloc(app_str_len + 1, GFP_KERNEL)",
+        4,
+        "fs/susfs.c drop __GFP_ZERO on app_strings copy",
+    )
+    changed |= c
+
+    # (d) Remove dead vfs_statfs() call in susfs_add_open_redirect() (field never read)
+    t, c = replace_once(
+        t,
+        "\t(void)vfs_statfs(&target_path, &new_entry_target->spoofed_kstatfs);\n",
+        "",
+        "fs/susfs.c remove dead vfs_statfs in add_open_redirect",
+    )
+    changed |= c
+    t, c = replace_once(
+        t,
+        "\tmemcpy(&new_entry_redirected->spoofed_kstatfs, &new_entry_target->spoofed_kstatfs, sizeof(struct kstatfs));\n",
+        "",
+        "fs/susfs.c remove dead spoofed_kstatfs memcpy in add_open_redirect",
+    )
+    changed |= c
+
+    # (e) DEFINE_STATIC_KEY_FALSE(susfs_has_sus_kstat) for zero-cost vfs_getattr_nosec()
+    t, c = replace_once(
+        t,
+        "/* sus_kstat */\n"
+        "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+        "static DEFINE_MUTEX(susfs_mutex_lock_sus_kstat);",
+        "/* sus_kstat */\n"
+        "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+        "DEFINE_STATIC_KEY_FALSE(susfs_has_sus_kstat);\n"
+        "static DEFINE_MUTEX(susfs_mutex_lock_sus_kstat);",
+        "fs/susfs.c define susfs_has_sus_kstat static key",
+    )
+    changed |= c
+    t, c = replace_once(
+        t,
+        "\t\tset_bit(AS_FLAGS_SUS_KSTAT, &fi->inode.i_mapping->flags);",
+        "\t\tset_bit(AS_FLAGS_SUS_KSTAT, &fi->inode.i_mapping->flags);\n"
+        "\t\tif (!static_key_enabled(&susfs_has_sus_kstat))\n"
+        "\t\t\tstatic_branch_enable(&susfs_has_sus_kstat);",
+        "fs/susfs.c enable susfs_has_sus_kstat (fuse)",
+    )
+    changed |= c
+    t, c = replace_once(
+        t,
+        "\tset_bit(AS_FLAGS_SUS_KSTAT, &inode->i_mapping->flags);",
+        "\tset_bit(AS_FLAGS_SUS_KSTAT, &inode->i_mapping->flags);\n"
+        "\tif (!static_key_enabled(&susfs_has_sus_kstat))\n"
+        "\t\tstatic_branch_enable(&susfs_has_sus_kstat);",
+        "fs/susfs.c enable susfs_has_sus_kstat (non-fuse)",
     )
     changed |= c
 

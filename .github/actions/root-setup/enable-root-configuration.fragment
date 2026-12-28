@@ -1,1 +1,5 @@
 CONFIG_KSU=y
+# CONFIG_KSU_SAMSUNG_KDP is not set # nocheck: only declared on Samsung-compat KSU trees
+# CONFIG_KSU_SAMSUNG_RKP is not set # nocheck: only declared on Samsung-compat KSU trees
+# CONFIG_KSU_SAMSUNG_DEFEX is not set # nocheck: only declared on Samsung-compat KSU trees
+# CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT is not set # nocheck: only declared on Samsung-compat KSU trees
